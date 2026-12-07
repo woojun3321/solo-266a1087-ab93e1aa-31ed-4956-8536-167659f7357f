@@ -1,0 +1,20 @@
+services:
+  clearance:
+    build: .
+    image: release-clearance:local
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      CLEARANCE_DB_PATH: /data/clearance.db
+      GATEWAY_IDS: "gateway-a,gateway-b"
+      WINDOW_MINUTES: "5"
+      MAX_ERROR_RATIO: "0.05"
+      MAX_WAIT_SECONDS: "90"
+      POLL_INTERVAL_SECONDS: "0.5"
+      REPORT_RETENTION_HOURS: "24"
+    volumes:
+      - clearance-data:/data
+    restart: unless-stopped
+
+volumes:
+  clearance-data:
