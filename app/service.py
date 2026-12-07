@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import logging
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -15,11 +18,19 @@ from .db import ClearanceData, Database
 from .domain import (
     Evaluation,
     ReportRecord,
+    RestorationExclusion,
+    ResolvedMinute,
     evaluate,
     iso_minute,
     last_complete_minutes,
+    minute_epoch,
+    minute_range_epochs,
+    minute_start,
+    resolve_restoration,
     utc_now,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class UnknownGateway(ValueError):
@@ -28,6 +39,82 @@ class UnknownGateway(ValueError):
 
 class InvalidReport(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    """Outcome of one report ingestion.
+
+    Tuple-compatible with the previous ``(accepted, stored_revision)``
+    contract so existing callers keep working; ``reason`` explains why a
+    report was or wasn't booked.
+    """
+
+    accepted: bool
+    stored_revision: int
+    reason: str = "booked"
+
+    def __iter__(self):
+        yield self.accepted
+        yield self.stored_revision
+
+
+@dataclass(frozen=True)
+class RestoreOutcome:
+    """Result of an atomic whole-range restoration."""
+
+    restoration_id: str
+    gateway_id: str
+    start_minute: int
+    end_minute: int
+    bad_revision: int
+    applied_at: str
+    items: tuple[ResolvedMinute, ...]
+
+    @property
+    def minutes_total(self) -> int:
+        return len(self.items)
+
+    @property
+    def restored_count(self) -> int:
+        return sum(1 for item in self.items if item.state == "restored")
+
+    @property
+    def missing_count(self) -> int:
+        return sum(1 for item in self.items if item.state == "missing")
+
+    @property
+    def missing_minutes(self) -> list[str]:
+        return [iso_minute(item.minute_start) for item in self.items if item.state == "missing"]
+
+
+@dataclass(frozen=True)
+class ReportMinuteView:
+    minute_start: int
+    reported: bool
+    revision: int | None
+    request_count: int | None
+    error_count: int | None
+    received_at: str | None
+
+
+@dataclass(frozen=True)
+class ReportRangeView:
+    gateway_id: str
+    minutes: tuple[int, ...]
+    items: tuple[ReportMinuteView, ...]
+
+
+@dataclass(frozen=True)
+class VersionHistoryItem:
+    booking_order: int
+    minute_start: int
+    revision: int
+    request_count: int
+    error_count: int
+    received_at: str
+    excluded: bool
+    exclusion_id: str | None
 
 
 @dataclass(frozen=True)
@@ -69,7 +156,7 @@ class ClearanceService:
         requests: int,
         errors: int,
         received_at: datetime | None = None,
-    ) -> tuple[bool, int]:
+    ) -> IngestResult:
         if gateway_id not in self.settings.gateway_ids:
             raise UnknownGateway(
                 f"unknown gateway {gateway_id!r}; expected one of "
@@ -87,7 +174,7 @@ class ClearanceService:
         if minute.timestamp() > self.clock().timestamp():
             raise InvalidReport("minute must not be in the future")
 
-        accepted, stored_revision = self.db.record_report(
+        accepted, stored_revision, reason = self.db.record_report(
             gateway_id=gateway_id,
             minute_start=int(minute.timestamp()),
             revision=revision,
@@ -97,13 +184,255 @@ class ClearanceService:
         )
         if accepted:
             self._prune()
-        return accepted, stored_revision
+        elif reason == "excluded_wrong_revision":
+            logger.info(
+                "refused excluded wrong revision gateway=%s minute=%s revision=%s",
+                gateway_id,
+                iso_minute(int(minute.timestamp()) // 60 * 60),
+                revision,
+            )
+        return IngestResult(accepted=accepted, stored_revision=stored_revision, reason=reason)
 
     def _prune(self) -> None:
         keep_from = int(
             (self.clock() - timedelta(hours=self.settings.report_retention_hours)).timestamp()
         )
         self.db.prune_reports(keep_from)
+
+    # -- restoration -----------------------------------------------------
+    def _validate_restore_window(
+        self, gateway_id: str, start: datetime, end: datetime
+    ) -> tuple[int, int]:
+        if gateway_id not in self.settings.gateway_ids:
+            raise UnknownGateway(
+                f"unknown gateway {gateway_id!r}; expected one of "
+                f"{list(self.settings.gateway_ids)}"
+            )
+        start_utc = start.astimezone(timezone.utc) if start.tzinfo else start.replace(
+            tzinfo=timezone.utc
+        )
+        end_utc = end.astimezone(timezone.utc) if end.tzinfo else end.replace(
+            tzinfo=timezone.utc
+        )
+        if start_utc.second or start_utc.microsecond or end_utc.second or end_utc.microsecond:
+            raise InvalidReport(
+                "start_minute and end_minute must be exact UTC minute boundaries "
+                "(seconds must be 00)"
+            )
+        start_epoch = int(start_utc.timestamp()) // 60 * 60
+        end_epoch = int(end_utc.timestamp()) // 60 * 60
+        if start_epoch > end_epoch:
+            raise InvalidReport("start_minute must be at or before end_minute (inclusive range)")
+        now = self.clock()
+        if end_epoch > minute_start(now):
+            raise InvalidReport("end_minute must not be in a future minute")
+        cutoff = int(
+            (now - timedelta(hours=self.settings.report_retention_hours)).timestamp()
+        )
+        if start_epoch < cutoff:
+            raise InvalidReport(
+                f"start_minute {iso_minute(start_epoch)} is outside the "
+                f"{self.settings.report_retention_hours:g}-hour retention window "
+                f"(reports older than {iso_minute(cutoff // 60 * 60)} are pruned)"
+            )
+        return start_epoch, end_epoch
+
+    def restore_reports(
+        self,
+        *,
+        gateway_id: str,
+        start_minute: datetime,
+        end_minute: datetime,
+        bad_revision: int,
+    ) -> RestoreOutcome:
+        """Restore one gateway's report segment by excluding a wrong revision.
+
+        The whole inclusive range is resolved and materialised inside a single
+        ``BEGIN IMMEDIATE`` transaction together with the restoration record
+        and its exclusion policy. Readers therefore observe either the entire
+        pre-restore segment or the entire post-restore segment; any failure
+        rolls the transaction back and leaves the previous reports in place.
+        """
+
+        start_epoch, end_epoch = self._validate_restore_window(
+            gateway_id, start_minute, end_minute
+        )
+        minutes = minute_range_epochs(start_epoch, end_epoch)
+        restoration_id = f"rst_{uuid.uuid4().hex[:16]}"
+        applied_at = self.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+        with self.db.transaction() as connection:
+            # Prior exclusions stay in force; the new wrong revision is added
+            # to the policy for this exact inclusive range.
+            exclusions = self.db.fetch_exclusions(gateway_id, connection)
+            exclusions.append(
+                RestorationExclusion(
+                    restoration_id=restoration_id,
+                    gateway_id=gateway_id,
+                    bad_revision=bad_revision,
+                    start_minute=start_epoch,
+                    end_minute=end_epoch,
+                )
+            )
+            versions = self.db.fetch_versions(
+                gateway_id,
+                start_minute=start_epoch,
+                end_minute=end_epoch,
+                connection=connection,
+            )
+            resolved = resolve_restoration(
+                minutes=minutes, versions=versions, exclusions=exclusions
+            )
+
+            for item in resolved:
+                if item.state == "restored":
+                    assert item.revision is not None and item.received_at is not None
+                    self.db.materialize_report(
+                        connection,
+                        gateway_id=gateway_id,
+                        minute_start=item.minute_start,
+                        revision=item.revision,
+                        request_count=item.request_count or 0,
+                        error_count=item.error_count or 0,
+                        received_at=item.received_at,
+                    )
+                else:
+                    # No booked, non-excluded version: the slot becomes 缺报.
+                    self.db.remove_report(
+                        connection, gateway_id=gateway_id, minute_start=item.minute_start
+                    )
+
+            restored_count = sum(1 for item in resolved if item.state == "restored")
+            missing_count = len(resolved) - restored_count
+            result_payload = [
+                {
+                    "minute": iso_minute(item.minute_start),
+                    "minute_start": item.minute_start,
+                    "state": item.state,
+                    "revision": item.revision,
+                    "requests": item.request_count,
+                    "errors5xx": item.error_count,
+                }
+                for item in resolved
+            ]
+            self.db.insert_restoration(
+                connection,
+                restoration_id=restoration_id,
+                gateway_id=gateway_id,
+                start_minute=start_epoch,
+                end_minute=end_epoch,
+                bad_revision=bad_revision,
+                status="applied",
+                created_at=applied_at,
+                applied_at=applied_at,
+                minutes_total=len(resolved),
+                minutes_restored=restored_count,
+                minutes_missing=missing_count,
+                result_json=json.dumps(result_payload, sort_keys=True),
+            )
+
+        logger.info(
+            "restored reports gateway=%s range=%s..%s bad_revision=%s "
+            "restored=%s missing=%s id=%s",
+            gateway_id,
+            iso_minute(start_epoch),
+            iso_minute(end_epoch),
+            bad_revision,
+            restored_count,
+            missing_count,
+            restoration_id,
+        )
+        return RestoreOutcome(
+            restoration_id=restoration_id,
+            gateway_id=gateway_id,
+            start_minute=start_epoch,
+            end_minute=end_epoch,
+            bad_revision=bad_revision,
+            applied_at=applied_at,
+            items=tuple(resolved),
+        )
+
+    def report_range_view(
+        self, *, gateway_id: str, start_minute: datetime, end_minute: datetime
+    ) -> ReportRangeView:
+        """Effective (materialised) reports for an inclusive UTC minute range."""
+
+        if gateway_id not in self.settings.gateway_ids:
+            raise UnknownGateway(
+                f"unknown gateway {gateway_id!r}; expected one of "
+                f"{list(self.settings.gateway_ids)}"
+            )
+        start_epoch = minute_epoch(start_minute)
+        end_epoch = minute_epoch(end_minute)
+        if start_epoch > end_epoch:
+            raise InvalidReport("start_minute must be at or before end_minute")
+        minutes = minute_range_epochs(start_epoch, end_epoch)
+        rows = self.db.fetch_reports(minutes, [gateway_id])
+        by_minute = {row.minute_start: row for row in rows}
+        items = tuple(
+            ReportMinuteView(
+                minute_start=minute,
+                reported=minute in by_minute,
+                revision=by_minute[minute].revision if minute in by_minute else None,
+                request_count=(
+                    by_minute[minute].request_count if minute in by_minute else None
+                ),
+                error_count=(
+                    by_minute[minute].error_count if minute in by_minute else None
+                ),
+                received_at=(
+                    by_minute[minute].received_at.isoformat(timespec="microseconds")
+                    if minute in by_minute
+                    else None
+                ),
+            )
+            for minute in minutes
+        )
+        return ReportRangeView(gateway_id=gateway_id, minutes=tuple(minutes), items=items)
+
+    def version_history(
+        self, *, gateway_id: str, minute: datetime
+    ) -> tuple[VersionHistoryItem, ...]:
+        """All booked versions for one minute with their exclusion state."""
+
+        if gateway_id not in self.settings.gateway_ids:
+            raise UnknownGateway(
+                f"unknown gateway {gateway_id!r}; expected one of "
+                f"{list(self.settings.gateway_ids)}"
+            )
+        epoch = minute_epoch(minute)
+        versions = self.db.fetch_versions(gateway_id, minute_start=epoch)
+        exclusions = self.db.fetch_exclusions(gateway_id)
+        items = []
+        for version in versions:
+            matching = next(
+                (
+                    exclusion
+                    for exclusion in exclusions
+                    if exclusion.bad_revision == version.revision
+                    and exclusion.start_minute <= epoch <= exclusion.end_minute
+                ),
+                None,
+            )
+            items.append(
+                VersionHistoryItem(
+                    booking_order=version.id,
+                    minute_start=epoch,
+                    revision=version.revision,
+                    request_count=version.request_count,
+                    error_count=version.error_count,
+                    received_at=version.received_at.isoformat(timespec="microseconds"),
+                    excluded=matching is not None,
+                    exclusion_id=matching.restoration_id if matching else None,
+                )
+            )
+        return tuple(items)
+
+    def list_restorations(self) -> list[dict]:
+        return self.db.list_restorations()
+
+    def get_restoration(self, restoration_id: str) -> dict | None:
+        return self.db.get_restoration(restoration_id)
 
     # -- evaluation ------------------------------------------------------
     def evaluate_minutes(self, minutes: Sequence[int], connection=None) -> Evaluation:

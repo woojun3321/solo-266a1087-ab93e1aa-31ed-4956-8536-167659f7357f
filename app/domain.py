@@ -23,6 +23,19 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def minute_epoch(value: datetime) -> int:
+    """Normalize a datetime to its UTC minute-boundary epoch seconds.
+
+    Naive datetimes are assumed to be UTC. Seconds/microseconds are floored,
+    callers that need strict boundary validation check the fields themselves.
+    """
+
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    value = value.astimezone(timezone.utc)
+    return int(value.timestamp()) // 60 * 60
+
+
 def minute_start(now: datetime) -> int:
     """Epoch seconds of the UTC minute containing ``now``."""
 
@@ -186,3 +199,118 @@ def evaluate(
         error_ratio=ratio,
         gateway_minutes=selected,
     )
+
+
+# ---------------------------------------------------------------------------
+# Version history and range restoration (wrong-revision recovery)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VersionRecord:
+    """One booked revision in the append-only per-gateway/minute history."""
+
+    id: int
+    gateway_id: str
+    minute_start: int
+    revision: int
+    request_count: int
+    error_count: int
+    received_at: datetime
+
+
+@dataclass(frozen=True)
+class RestorationExclusion:
+    """A wrong revision excluded for a closed UTC minute range.
+
+    Every committed restoration is also an exclusion policy: a report whose
+    ``(gateway, revision)`` matches and whose minute lies in
+    ``[start_minute, end_minute]`` must never be booked again (late arrival or
+    retransmission of the wrong version is refused).
+    """
+
+    restoration_id: str
+    gateway_id: str
+    bad_revision: int
+    start_minute: int
+    end_minute: int
+
+
+@dataclass(frozen=True)
+class ResolvedMinute:
+    """Result of restoring one minute: the winning non-excluded version or a gap."""
+
+    minute_start: int
+    state: str  # "restored" | "missing"
+    revision: int | None = None
+    request_count: int | None = None
+    error_count: int | None = None
+    received_at: datetime | None = None
+
+
+def exclusion_covers(exclusion: RestorationExclusion, *, gateway_id: str,
+                     revision: int, minute_start: int) -> bool:
+    return (
+        exclusion.gateway_id == gateway_id
+        and exclusion.bad_revision == revision
+        and exclusion.start_minute <= minute_start <= exclusion.end_minute
+    )
+
+
+def resolve_restoration(
+    *,
+    minutes: Sequence[int],
+    versions: Sequence[VersionRecord],
+    exclusions: Sequence[RestorationExclusion],
+) -> list[ResolvedMinute]:
+    """Resolve a restored minute range.
+
+    For every minute in ``minutes`` (oldest first) the rule is: take the
+    highest revision among *booked* versions that are *not excluded* by any
+    restoration covering that minute. If no such version exists the minute is
+    reported as ``missing`` (缺报). Selection is revision-based and therefore
+    independent of the order rows were fetched; ``id`` only breaks ties.
+    """
+
+    by_minute: dict[int, list[VersionRecord]] = {}
+    for version in versions:
+        by_minute.setdefault(version.minute_start, []).append(version)
+
+    resolved: list[ResolvedMinute] = []
+    for minute in minutes:
+        candidates = [
+            version
+            for version in by_minute.get(minute, ())
+            if not any(
+                exclusion_covers(
+                    exclusion,
+                    gateway_id=version.gateway_id,
+                    revision=version.revision,
+                    minute_start=minute,
+                )
+                for exclusion in exclusions
+            )
+        ]
+        if not candidates:
+            resolved.append(ResolvedMinute(minute_start=minute, state="missing"))
+            continue
+        winner = max(candidates, key=lambda version: (version.revision, version.id))
+        resolved.append(
+            ResolvedMinute(
+                minute_start=minute,
+                state="restored",
+                revision=winner.revision,
+                request_count=winner.request_count,
+                error_count=winner.error_count,
+                received_at=winner.received_at,
+            )
+        )
+    return resolved
+
+
+def minute_range_epochs(start_minute: int, end_minute: int) -> list[int]:
+    """All UTC minute boundaries in the inclusive ``[start, end]`` range."""
+
+    if start_minute > end_minute:
+        raise ValueError("start_minute must be <= end_minute")
+    return list(range(start_minute, end_minute + 60, 60))

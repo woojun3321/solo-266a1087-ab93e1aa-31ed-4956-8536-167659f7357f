@@ -3,6 +3,12 @@
 Endpoints
 ---------
 POST /api/v1/reports                     ingest a per-gateway minute report
+GET  /api/v1/reports                     effective reports over a UTC minute range
+GET  /api/v1/reports/versions            every booked version of one minute
+POST /api/v1/reports/restore             restore a range by excluding a wrong revision
+POST /api/v1/restore                     alias for /api/v1/reports/restore
+GET  /api/v1/restorations                list committed range restorations
+GET  /api/v1/restorations/{id}          fetch one restoration with per-minute result
 POST /api/v1/clearances                  apply for a release clearance
 GET  /api/v1/clearances/{release_id}     fetch a decision (survives restarts)
 POST /api/v1/credentials/verify          verify a credential
@@ -13,13 +19,18 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .domain import iso_minute
-from .service import ClearanceOutcome, ClearanceService, InvalidReport, UnknownGateway
+from .service import (
+    ClearanceOutcome,
+    ClearanceService,
+    InvalidReport,
+    UnknownGateway,
+)
 
 _RELEASE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
 ReleaseId = Annotated[str, Path(pattern=_RELEASE_PATTERN)]
@@ -55,6 +66,113 @@ class ReportAccepted(BaseModel):
     gateway_id: str
     minute: str
     stored_revision: int
+    reason: str = Field(
+        default="booked",
+        description=(
+            "booked | duplicate_version | stale_revision | "
+            "excluded_wrong_revision"
+        ),
+    )
+
+
+class RestoreIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gateway_id: str = Field(min_length=1, max_length=64, description="Gateway to restore")
+    start_minute: datetime = Field(
+        description="Inclusive UTC start minute boundary, e.g. 2026-12-07T00:00:00Z"
+    )
+    end_minute: datetime = Field(
+        description="Inclusive UTC end minute boundary, within the retention window"
+    )
+    bad_revision: int = Field(
+        ge=1,
+        description="Revision number of the wrong (post-upgrade) version to exclude",
+    )
+
+    @field_validator("start_minute", "end_minute")
+    @classmethod
+    def _minute_has_tz(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("minute must include a timezone (prefer UTC, e.g. ...Z)")
+        return value
+
+
+class RestoredMinuteOut(BaseModel):
+    minute: str
+    state: Literal["restored", "missing"]
+    revision: int | None = None
+    requests: int | None = None
+    errors5xx: int | None = None
+
+
+class RestoreOut(BaseModel):
+    restoration_id: str
+    status: str
+    gateway_id: str
+    start: str
+    end: str
+    minutes: int
+    bad_revision: int
+    restored_count: int
+    missing_count: int
+    missing_minutes: list[str]
+    applied_at: str
+    items: list[RestoredMinuteOut]
+
+
+class ReportMinuteOut(BaseModel):
+    minute: str
+    status: Literal["reported", "missing"]
+    revision: int | None = None
+    requests: int | None = None
+    errors5xx: int | None = None
+    received_at: str | None = None
+
+
+class ReportRangeOut(BaseModel):
+    gateway_id: str
+    start: str
+    end: str
+    minutes: int
+    reported_count: int
+    missing_count: int
+    missing_minutes: list[str]
+    items: list[ReportMinuteOut]
+
+
+class VersionOut(BaseModel):
+    booking_order: int
+    minute: str
+    revision: int
+    requests: int
+    errors5xx: int
+    received_at: str
+    excluded: bool
+    exclusion_id: str | None = None
+
+
+class VersionHistoryOut(BaseModel):
+    gateway_id: str
+    minute: str
+    versions: list[VersionOut]
+
+
+class RestorationSummaryOut(BaseModel):
+    restoration_id: str
+    gateway_id: str
+    start: str
+    end: str
+    bad_revision: int
+    status: str
+    applied_at: str
+    minutes_total: int
+    minutes_restored: int
+    minutes_missing: int
+
+
+class RestorationDetailOut(RestorationSummaryOut):
+    result: list[dict]
 
 
 class ClearanceIn(BaseModel):
@@ -202,7 +320,7 @@ def _clearance_response(outcome: ClearanceOutcome) -> ClearanceOut:
 )
 def submit_report(payload: ReportIn, service: ServiceDep) -> ReportAccepted:
     try:
-        accepted, stored_revision = service.ingest(
+        result = service.ingest(
             gateway_id=payload.gateway_id,
             minute=payload.minute,
             revision=payload.revision,
@@ -216,10 +334,209 @@ def submit_report(payload: ReportIn, service: ServiceDep) -> ReportAccepted:
             status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_report", str(exc)
         ) from exc
     return ReportAccepted(
-        accepted=accepted,
+        accepted=result.accepted,
         gateway_id=payload.gateway_id,
         minute=iso_minute(int(payload.minute.timestamp()) // 60 * 60),
-        stored_revision=stored_revision,
+        stored_revision=result.stored_revision,
+        reason=result.reason,
+    )
+
+
+@router.get(
+    "/reports",
+    response_model=ReportRangeOut,
+    summary="Read the effective report for a gateway over an inclusive UTC minute range",
+)
+def read_reports(
+    service: ServiceDep,
+    gateway_id: str = Query(min_length=1, max_length=64),
+    start_minute: datetime = Query(
+        description="Inclusive UTC start minute boundary, e.g. 2026-12-07T00:00:00Z"
+    ),
+    end_minute: datetime = Query(
+        description="Inclusive UTC end minute boundary, e.g. 2026-12-07T01:00:00Z"
+    ),
+) -> ReportRangeOut:
+    try:
+        view = service.report_range_view(
+            gateway_id=gateway_id, start_minute=start_minute, end_minute=end_minute
+        )
+    except UnknownGateway as exc:
+        raise _http_error(status.HTTP_404_NOT_FOUND, "unknown_gateway", str(exc)) from exc
+    except InvalidReport as exc:
+        raise _http_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_range", str(exc)
+        ) from exc
+    items = [
+        ReportMinuteOut(
+            minute=iso_minute(item.minute_start),
+            status="reported" if item.reported else "missing",
+            revision=item.revision,
+            requests=item.request_count,
+            errors5xx=item.error_count,
+            received_at=item.received_at,
+        )
+        for item in view.items
+    ]
+    missing = [item.minute for item in items if item.status == "missing"]
+    return ReportRangeOut(
+        gateway_id=view.gateway_id,
+        start=iso_minute(view.minutes[0]),
+        end=iso_minute(view.minutes[-1]),
+        minutes=len(view.minutes),
+        reported_count=len(items) - len(missing),
+        missing_count=len(missing),
+        missing_minutes=missing,
+        items=items,
+    )
+
+
+@router.get(
+    "/reports/versions",
+    response_model=VersionHistoryOut,
+    summary="List every booked version of one gateway/minute (original basis)",
+)
+def read_report_versions(
+    service: ServiceDep,
+    gateway_id: str = Query(min_length=1, max_length=64),
+    minute: datetime = Query(description="UTC minute boundary, e.g. 2026-12-07T00:00:00Z"),
+) -> VersionHistoryOut:
+    try:
+        versions = service.version_history(gateway_id=gateway_id, minute=minute)
+    except UnknownGateway as exc:
+        raise _http_error(status.HTTP_404_NOT_FOUND, "unknown_gateway", str(exc)) from exc
+    except InvalidReport as exc:
+        raise _http_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_minute", str(exc)
+        ) from exc
+    return VersionHistoryOut(
+        gateway_id=gateway_id,
+        minute=iso_minute(int(minute.timestamp()) // 60 * 60),
+        versions=[
+            VersionOut(
+                booking_order=item.booking_order,
+                minute=iso_minute(item.minute_start),
+                revision=item.revision,
+                requests=item.request_count,
+                errors5xx=item.error_count,
+                received_at=item.received_at,
+                excluded=item.excluded,
+                exclusion_id=item.exclusion_id,
+            )
+            for item in versions
+        ],
+    )
+
+
+def _restore_response(outcome) -> RestoreOut:
+    return RestoreOut(
+        restoration_id=outcome.restoration_id,
+        status="applied",
+        gateway_id=outcome.gateway_id,
+        start=iso_minute(outcome.start_minute),
+        end=iso_minute(outcome.end_minute),
+        minutes=outcome.minutes_total,
+        bad_revision=outcome.bad_revision,
+        restored_count=outcome.restored_count,
+        missing_count=outcome.missing_count,
+        missing_minutes=outcome.missing_minutes,
+        applied_at=outcome.applied_at,
+        items=[
+            RestoredMinuteOut(
+                minute=iso_minute(item.minute_start),
+                state=item.state,
+                revision=item.revision,
+                requests=item.request_count,
+                errors5xx=item.error_count,
+            )
+            for item in outcome.items
+        ],
+    )
+
+
+@router.post(
+    "/reports/restore",
+    response_model=RestoreOut,
+    status_code=status.HTTP_200_OK,
+    summary="Restore a gateway segment by excluding the wrong revision",
+    responses={
+        200: {"description": "Whole range restored atomically (some minutes may be missing)"},
+        404: {"description": "Unknown gateway"},
+        422: {"description": "Invalid minute range or bad revision"},
+        500: {"description": "Write failure; the previous reports are preserved (rollback)"},
+    },
+)
+@router.post("/restore", response_model=RestoreOut, status_code=status.HTTP_200_OK,
+             include_in_schema=False)
+def restore_reports(payload: RestoreIn, service: ServiceDep) -> RestoreOut:
+    try:
+        outcome = service.restore_reports(
+            gateway_id=payload.gateway_id,
+            start_minute=payload.start_minute,
+            end_minute=payload.end_minute,
+            bad_revision=payload.bad_revision,
+        )
+    except UnknownGateway as exc:
+        raise _http_error(status.HTTP_404_NOT_FOUND, "unknown_gateway", str(exc)) from exc
+    except InvalidReport as exc:
+        raise _http_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_restore", str(exc)
+        ) from exc
+    return _restore_response(outcome)
+
+
+@router.get(
+    "/restorations",
+    response_model=list[RestorationSummaryOut],
+    summary="List committed report restorations (newest first)",
+)
+def list_restorations(service: ServiceDep) -> list[RestorationSummaryOut]:
+    return [
+        RestorationSummaryOut(
+            restoration_id=row["restoration_id"],
+            gateway_id=row["gateway_id"],
+            start=iso_minute(row["start_minute"]),
+            end=iso_minute(row["end_minute"]),
+            bad_revision=row["bad_revision"],
+            status=row["status"],
+            applied_at=row["applied_at"],
+            minutes_total=row["minutes_total"],
+            minutes_restored=row["minutes_restored"],
+            minutes_missing=row["minutes_missing"],
+        )
+        for row in service.list_restorations()
+    ]
+
+
+@router.get(
+    "/restorations/{restoration_id}",
+    response_model=RestorationDetailOut,
+    summary="Fetch one restoration with its per-minute resolution",
+    responses={404: {"description": "Restoration not found"}},
+)
+def get_restoration(
+    service: ServiceDep,
+    restoration_id: str = Path(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
+) -> RestorationDetailOut:
+    row = service.get_restoration(restoration_id)
+    if row is None:
+        raise _http_error(
+            status.HTTP_404_NOT_FOUND,
+            "restoration_not_found",
+            f"no restoration {restoration_id!r}",
+        )
+    return RestorationDetailOut(
+        restoration_id=row["restoration_id"],
+        gateway_id=row["gateway_id"],
+        start=iso_minute(row["start_minute"]),
+        end=iso_minute(row["end_minute"]),
+        bad_revision=row["bad_revision"],
+        status=row["status"],
+        applied_at=row["applied_at"],
+        minutes_total=row["minutes_total"],
+        minutes_restored=row["minutes_restored"],
+        minutes_missing=row["minutes_missing"],
+        result=row["result"],
     )
 
 

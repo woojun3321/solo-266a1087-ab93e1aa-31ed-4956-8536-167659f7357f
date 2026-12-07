@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Iterator, Sequence
 
-from .domain import ReportRecord
+from .domain import ReportRecord, RestorationExclusion, VersionRecord
 
 
 def to_iso(value: datetime) -> str:
@@ -51,6 +51,47 @@ CREATE TABLE IF NOT EXISTS reports (
     PRIMARY KEY (gateway_id, minute_start)
 );
 CREATE INDEX IF NOT EXISTS idx_reports_minute_start ON reports (minute_start);
+
+-- Append-only version history. Every booked revision is kept here so that a
+-- wrong revision can later be excluded and an earlier good revision restored.
+-- ``id`` is the original booking order (入账顺序). The legacy ``reports``
+-- table is the materialised *effective* view; its rows are backfilled into
+-- this table once when an old database is opened by the new code.
+CREATE TABLE IF NOT EXISTS report_versions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    gateway_id    TEXT    NOT NULL,
+    minute_start  INTEGER NOT NULL,
+    revision      INTEGER NOT NULL CHECK (revision >= 1),
+    request_count INTEGER NOT NULL CHECK (request_count >= 0),
+    error_count   INTEGER NOT NULL
+                  CHECK (error_count >= 0 AND error_count <= request_count),
+    received_at   TEXT    NOT NULL,
+    UNIQUE (gateway_id, minute_start, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_report_versions_lookup
+    ON report_versions (gateway_id, minute_start, revision);
+CREATE INDEX IF NOT EXISTS idx_report_versions_minute
+    ON report_versions (minute_start);
+
+-- Committed range restorations. Each row is also the exclusion policy for the
+-- named wrong revision over its inclusive minute range: late or retransmitted
+-- reports carrying that revision for a covered minute are refused on ingest.
+CREATE TABLE IF NOT EXISTS report_restorations (
+    restoration_id    TEXT    PRIMARY KEY,
+    gateway_id         TEXT    NOT NULL,
+    start_minute       INTEGER NOT NULL,
+    end_minute         INTEGER NOT NULL,
+    bad_revision       INTEGER NOT NULL CHECK (bad_revision >= 1),
+    status             TEXT    NOT NULL,
+    created_at         TEXT    NOT NULL,
+    applied_at         TEXT    NOT NULL,
+    minutes_total      INTEGER NOT NULL,
+    minutes_restored   INTEGER NOT NULL,
+    minutes_missing    INTEGER NOT NULL,
+    result_json        TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_restorations_gateway
+    ON report_restorations (gateway_id, applied_at);
 
 CREATE TABLE IF NOT EXISTS clearances (
     release_id       TEXT    PRIMARY KEY,
@@ -127,6 +168,18 @@ class Database:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(_SCHEMA)
+            # Seed version history from the reports already present in an old
+            # database: those existing rows are the starting point of the
+            # version history. Idempotent: versions booked afterwards already
+            # carry their own (gateway, minute, revision) unique key.
+            connection.execute(
+                "INSERT OR IGNORE INTO report_versions "
+                "(gateway_id, minute_start, revision, request_count, "
+                " error_count, received_at) "
+                "SELECT gateway_id, minute_start, revision, request_count, "
+                "       error_count, received_at "
+                "FROM reports"
+            )
 
     # -- metadata ---------------------------------------------------------
     def ensure_signing_key(self) -> str:
@@ -159,11 +212,19 @@ class Database:
         error_count: int,
         received_at: datetime,
         connection: sqlite3.Connection | None = None,
-    ) -> tuple[bool, int]:
-        """Book a report if ``revision`` is strictly newer than what is stored.
+    ) -> tuple[bool, int, str]:
+        """Book a report into the version ledger and materialise the view.
 
-        Returns ``(accepted, stored_revision)``. Equal/older revisions are
-        ignored, keeping retries idempotent.
+        Returns ``(accepted, stored_revision, reason)`` where ``reason`` is
+        one of ``booked``, ``duplicate_version`` (a retransmission of a
+        version already in the history), ``stale_revision`` (an older
+        revision than the currently effective one) or
+        ``excluded_wrong_revision`` (the revision was named as a wrong
+        version by a committed restoration covering this minute).
+
+        The append-only ``report_versions`` ledger keeps every booked
+        revision in booking order; ``reports`` stays the materialised
+        effective view consumed by evaluation and the report query API.
         """
 
         if connection is None:
@@ -182,6 +243,54 @@ class Database:
             "SELECT revision FROM reports WHERE gateway_id = ? AND minute_start = ?",
             (gateway_id, minute_start),
         ).fetchone()
+        effective_revision = row["revision"] if row is not None else None
+
+        # A committed restoration excludes this wrong revision over a range
+        # covering the minute: late arrivals and retransmissions are refused
+        # even when their revision is newer than the restored effective one.
+        excluded = connection.execute(
+            "SELECT restoration_id FROM report_restorations "
+            "WHERE gateway_id = ? AND bad_revision = ? "
+            "AND start_minute <= ? AND end_minute >= ? LIMIT 1",
+            (gateway_id, revision, minute_start, minute_start),
+        ).fetchone()
+        if excluded is not None:
+            return (
+                False,
+                effective_revision if effective_revision is not None else 0,
+                "excluded_wrong_revision",
+            )
+
+        # Retransmission of a version already present in the ledger is an
+        # idempotent no-op (the original booking order is preserved).
+        version = connection.execute(
+            "SELECT id FROM report_versions "
+            "WHERE gateway_id = ? AND minute_start = ? AND revision = ?",
+            (gateway_id, minute_start, revision),
+        ).fetchone()
+        if version is not None:
+            return (
+                False,
+                effective_revision if effective_revision is not None else revision,
+                "duplicate_version",
+            )
+
+        if row is not None and revision <= effective_revision:
+            return False, effective_revision, "stale_revision"
+
+        connection.execute(
+            "INSERT INTO report_versions "
+            "(gateway_id, minute_start, revision, request_count, error_count, received_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                gateway_id,
+                minute_start,
+                revision,
+                request_count,
+                error_count,
+                to_iso(received_at),
+            ),
+        )
         if row is None:
             connection.execute(
                 "INSERT INTO reports "
@@ -196,8 +305,7 @@ class Database:
                     to_iso(received_at),
                 ),
             )
-            return True, revision
-        if revision > row["revision"]:
+        else:
             connection.execute(
                 "UPDATE reports SET revision = ?, request_count = ?, error_count = ?, "
                 "received_at = ? WHERE gateway_id = ? AND minute_start = ?",
@@ -210,8 +318,190 @@ class Database:
                     minute_start,
                 ),
             )
-            return True, revision
-        return False, row["revision"]
+        return True, revision, "booked"
+
+    def fetch_versions(
+        self,
+        gateway_id: str,
+        *,
+        minute_start: int | None = None,
+        start_minute: int | None = None,
+        end_minute: int | None = None,
+        connection: sqlite3.Connection | None = None,
+    ) -> list[VersionRecord]:
+        """Return ledger versions in original booking order (``id`` ascending)."""
+
+        clauses = ["gateway_id = ?"]
+        params: list[object] = [gateway_id]
+        if minute_start is not None:
+            clauses.append("minute_start = ?")
+            params.append(minute_start)
+        if start_minute is not None:
+            clauses.append("minute_start >= ?")
+            params.append(start_minute)
+        if end_minute is not None:
+            clauses.append("minute_start <= ?")
+            params.append(end_minute)
+        sql = (
+            "SELECT id, gateway_id, minute_start, revision, request_count, "
+            "error_count, received_at FROM report_versions "
+            f"WHERE {' AND '.join(clauses)} ORDER BY id"
+        )
+        if connection is None:
+            with self._connection() as conn:
+                rows = conn.execute(sql, params).fetchall()
+        else:
+            rows = connection.execute(sql, params).fetchall()
+        return [
+            VersionRecord(
+                id=row["id"],
+                gateway_id=row["gateway_id"],
+                minute_start=row["minute_start"],
+                revision=row["revision"],
+                request_count=row["request_count"],
+                error_count=row["error_count"],
+                received_at=from_iso(row["received_at"]),
+            )
+            for row in rows
+        ]
+
+    def fetch_exclusions(
+        self, gateway_id: str, connection: sqlite3.Connection | None = None
+    ) -> list[RestorationExclusion]:
+        sql = (
+            "SELECT restoration_id, gateway_id, bad_revision, start_minute, end_minute "
+            "FROM report_restorations WHERE gateway_id = ?"
+        )
+        if connection is None:
+            with self._connection() as conn:
+                rows = conn.execute(sql, (gateway_id,)).fetchall()
+        else:
+            rows = connection.execute(sql, (gateway_id,)).fetchall()
+        return [
+            RestorationExclusion(
+                restoration_id=row["restoration_id"],
+                gateway_id=row["gateway_id"],
+                bad_revision=row["bad_revision"],
+                start_minute=row["start_minute"],
+                end_minute=row["end_minute"],
+            )
+            for row in rows
+        ]
+
+    def materialize_report(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        gateway_id: str,
+        minute_start: int,
+        revision: int,
+        request_count: int,
+        error_count: int,
+        received_at: datetime,
+    ) -> None:
+        """Point the effective ``reports`` row at a restored version (upsert)."""
+
+        connection.execute(
+            "INSERT INTO reports "
+            "(gateway_id, minute_start, revision, request_count, error_count, received_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(gateway_id, minute_start) DO UPDATE SET "
+            "revision = excluded.revision, "
+            "request_count = excluded.request_count, "
+            "error_count = excluded.error_count, "
+            "received_at = excluded.received_at",
+            (
+                gateway_id,
+                minute_start,
+                revision,
+                request_count,
+                error_count,
+                to_iso(received_at),
+            ),
+        )
+
+    def remove_report(
+        self, connection: sqlite3.Connection, *, gateway_id: str, minute_start: int
+    ) -> None:
+        """Remove the effective row for a minute that has no usable version."""
+
+        connection.execute(
+            "DELETE FROM reports WHERE gateway_id = ? AND minute_start = ?",
+            (gateway_id, minute_start),
+        )
+
+    def insert_restoration(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        restoration_id: str,
+        gateway_id: str,
+        start_minute: int,
+        end_minute: int,
+        bad_revision: int,
+        status: str,
+        created_at: str,
+        applied_at: str,
+        minutes_total: int,
+        minutes_restored: int,
+        minutes_missing: int,
+        result_json: str,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO report_restorations "
+            "(restoration_id, gateway_id, start_minute, end_minute, bad_revision, "
+            " status, created_at, applied_at, minutes_total, minutes_restored, "
+            " minutes_missing, result_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                restoration_id,
+                gateway_id,
+                start_minute,
+                end_minute,
+                bad_revision,
+                status,
+                created_at,
+                applied_at,
+                minutes_total,
+                minutes_restored,
+                minutes_missing,
+                result_json,
+            ),
+        )
+
+    @staticmethod
+    def _row_to_restoration(row: sqlite3.Row) -> dict:
+        return {
+            "restoration_id": row["restoration_id"],
+            "gateway_id": row["gateway_id"],
+            "start_minute": row["start_minute"],
+            "end_minute": row["end_minute"],
+            "bad_revision": row["bad_revision"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "applied_at": row["applied_at"],
+            "minutes_total": row["minutes_total"],
+            "minutes_restored": row["minutes_restored"],
+            "minutes_missing": row["minutes_missing"],
+            "result": json.loads(row["result_json"]),
+        }
+
+    def list_restorations(self, limit: int = 100) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM report_restorations ORDER BY applied_at DESC, "
+                "restoration_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_restoration(row) for row in rows]
+
+    def get_restoration(self, restoration_id: str) -> dict | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM report_restorations WHERE restoration_id = ?",
+                (restoration_id,),
+            ).fetchone()
+        return self._row_to_restoration(row) if row is not None else None
 
     def fetch_reports(
         self,
@@ -247,11 +537,23 @@ class Database:
         ]
 
     def prune_reports(self, older_than_minute_start: int) -> int:
+        """Delete effective rows and every history version older than cutoff.
+
+        Retention is anchored to the minute bucket (the original rule), so
+        each version is cleaned under the same retention policy as the
+        report it belonged to.
+        """
+
         with self._connection() as connection:
             cursor = connection.execute(
                 "DELETE FROM reports WHERE minute_start < ?", (older_than_minute_start,)
             )
-            return cursor.rowcount
+            deleted_reports = cursor.rowcount
+            cursor = connection.execute(
+                "DELETE FROM report_versions WHERE minute_start < ?",
+                (older_than_minute_start,),
+            )
+            return deleted_reports + cursor.rowcount
 
     # -- clearances -------------------------------------------------------
     @staticmethod
